@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCapabilities, setCapabilities } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 
 const _convertToPngMock = vi.hoisted(() => vi.fn(async () => null));
 
@@ -219,6 +219,8 @@ const {
   _getMessageBufferForTest,
   _setCurrentModelForTest,
   _setPiForTest,
+  _getPiForTest,
+  _resetSessionIsolationForTest,
   _getCurrentTurnIdForTest,
   _getPendingSteerIdsForTest,
   _connectForTest,
@@ -4499,6 +4501,74 @@ describe("local config owns mesh name", () => {
     const stop = captureHandler("remote-pi stop");
     await stop("", makeMockCtx(cwd));
     _resetCwdLockForTest();
+  });
+});
+
+// ── subagent relay isolation ─────────────────────────────────────────────────
+
+describe("subagent relay isolation", () => {
+  test("does not initialize or rebind remote-pi for a subagent", async () => {
+    _resetSessionIsolationForTest();
+    _setDisposedForTest(false);
+    _resetAutoInitedForTest();
+    const cwd = mkdtempSync(join(tmpdir(), "remote-pi-subagent-"));
+
+    const makeLifecyclePi = () => {
+      const handlers = new Map<string, (event: any, ctx: any) => any>();
+      const commands: string[] = [];
+      const pi = {
+        on(event: string, handler: (event: any, ctx: any) => any) { handlers.set(event, handler); },
+        registerCommand(name: string) { commands.push(name); },
+        registerTool: () => undefined, registerShortcut: () => undefined,
+        registerFlag: () => undefined, getFlag: () => undefined,
+        registerMessageRenderer: () => undefined,
+        sendMessage: vi.fn(), sendUserMessage: vi.fn(),
+      } as unknown as ExtensionAPI;
+      return { pi, handlers, commands };
+    };
+    const makeSessionCtx = (parentSession?: string, prompt = "main") => ({
+      ui: { notify: vi.fn() }, cwd, abort: vi.fn(),
+      sessionManager: { getHeader: () => ({ parentSession }) },
+      getSystemPrompt: () => prompt,
+    } as unknown as ExtensionContext);
+
+    try {
+      const parent = makeLifecyclePi();
+      extension(parent.pi);
+      const parentStart = parent.handlers.get("session_start");
+      expect(parentStart).toBeDefined();
+      await parentStart!({ type: "session_start", reason: "startup" }, makeSessionCtx());
+      expect(_getPiForTest()).toBe(parent.pi);
+
+      const child = makeLifecyclePi();
+      extension(child.pi);
+      expect(child.commands).not.toContain("remote-pi");
+      expect(child.handlers.has("session_shutdown")).toBe(false);
+      const childStart = child.handlers.get("session_start");
+      expect(childStart).toBeDefined();
+      await childStart!(
+        { type: "session_start", reason: "startup" },
+        makeSessionCtx("/parent.jsonl", '<active_agent name="Explore"/>'),
+      );
+      expect(_getPiForTest()).toBe(parent.pi);
+      expect(child.commands).not.toContain("remote-pi");
+      expect(child.handlers.has("session_shutdown")).toBe(false);
+
+      // A genuine top-level replacement must still initialize and take ownership.
+      const replacement = makeLifecyclePi();
+      extension(replacement.pi);
+      const replacementStart = replacement.handlers.get("session_start");
+      expect(replacementStart).toBeDefined();
+      await replacementStart!({ type: "session_start", reason: "resume" }, makeSessionCtx());
+      expect(replacement.commands).toContain("remote-pi");
+      expect(_getPiForTest()).toBe(replacement.pi);
+    } finally {
+      _resetSessionIsolationForTest();
+      _setDisposedForTest(false);
+      _resetAutoInitedForTest();
+      _resetCwdLockForTest();
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
 

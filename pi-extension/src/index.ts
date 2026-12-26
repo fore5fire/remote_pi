@@ -36,6 +36,7 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
   ExtensionFactory,
+  SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { SettingsManager, convertToPng } from "@earendil-works/pi-coding-agent";
 import { type Ed25519Keypair } from "./pairing/crypto.js";
@@ -1065,6 +1066,16 @@ export function _setPiForTest(pi: unknown): void {
   _pi = pi as typeof _pi;
 }
 
+/** Test-only: inspect the session API currently selected for remote messages. */
+export function _getPiForTest(): ExtensionAPI | null { return _pi; }
+
+/** Test-only: reset session ownership between isolation regression tests. */
+export function _resetSessionIsolationForTest(): void {
+  _rootPi = null;
+  _pi = null;
+  _subagentApis = new WeakSet<object>();
+}
+
 /**
  * Persist a model change to the PROJECT settings (`<cwd>/.pi/settings.json`) so
  * a model picked from the app survives a Pi/daemon restart. `pi.setModel` only
@@ -1099,8 +1110,11 @@ type ClientUserMessage = Extract<ClientMessage, { type: "user_message" }>;
 // Per-turn messaging state
 let _currentTurnId: string | null = null;
 
-// Module-level pi reference
+// Module-level pi reference. The root session owns the relay; later
+// subagent extension instances must not rebind this reference.
 let _pi: ExtensionAPI | null = null;
+let _rootPi: ExtensionAPI | null = null;
+let _subagentApis = new WeakSet<object>();
 
 // Plan/57 — Bridge to pi-ask's clarification-flow events. null until the
 // extension factory wires it (and null if the SDK exposes no events bus).
@@ -2068,11 +2082,33 @@ function _appliedRegistry(): WeakSet<object> {
   return (g[_APPLIED_REGISTRY_KEY] ??= new WeakSet<object>());
 }
 
-const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
-  const applied = _appliedRegistry();
-  if (applied.has(pi)) return;  // this session's pi was already wired
-  applied.add(pi);
+function _hasActiveAgentMarker(ctx: ExtensionContext): boolean {
+  try {
+    return ctx.getSystemPrompt().includes("<active_agent name=");
+  } catch {
+    return false;
+  }
+}
 
+function _hasSessionMetadata(ctx: ExtensionContext): boolean {
+  return typeof ctx.sessionManager?.getHeader === "function";
+}
+
+function _isSubagentSession(event: SessionStartEvent, ctx: ExtensionContext): boolean {
+  if (_hasActiveAgentMarker(ctx)) return true;
+  try {
+    // Persisted pi-subagents sessions have a parentSession header. The
+    // active_agent marker also covers in-memory subagents.
+    return event.reason === "startup" && Boolean(ctx.sessionManager.getHeader()?.parentSession);
+  } catch {
+    return false;
+  }
+}
+
+function initialize(
+  pi: ExtensionAPI,
+  registerSessionStart = true,
+): (event: SessionStartEvent, ctx: ExtensionContext) => void {
   _pi = pi;
 
   // Plan/57 — bridge @eko24ive/pi-ask clarification flows to the paired app.
@@ -2338,7 +2374,16 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // "stale after session replacement" crash when the app taps Compact after a
   // New session. Fires on startup/new/fork/reload/resume; the ctx is always
   // bound to the current session.
-  pi.on("session_start", (_event, ctx) => {
+  const onSessionStart = (_event: SessionStartEvent, ctx: ExtensionContext): void => {
+    if (_isSubagentSession(_event, ctx)) {
+      _subagentApis.add(pi);
+      if (_rootPi && _rootPi !== pi) _pi = _rootPi;
+      return;
+    }
+    // Real Pi contexts expose sessionManager. Keeping this guard also lets
+    // lightweight test contexts exercise the legacy lifecycle unchanged.
+    if (_hasSessionMetadata(ctx)) _rootPi = pi;
+    _pi = pi;
     _lastEventCtx = ctx;
     // session_shutdown disposes per-session pi-ask subscriptions. A host that
     // reuses this module instance does NOT re-run the factory, so rebind the
@@ -2406,7 +2451,8 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
         void _cmdRoot(initCtx);
       }
     }
-  });
+  };
+  if (registerSessionStart) pi.on("session_start", onSessionStart);
 
   // Tear down THIS instance's live handles when the SDK replaces the session
   // (switch_session / new / fork / reload / quit). This is the fix for the
@@ -2433,7 +2479,8 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // up exactly ONE connection bound to the restored session. Idempotent +
   // best-effort: every step is guarded so a partially-initialised instance
   // (e.g. shutdown lands mid-`_cmdRoot`) tears down without throwing.
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
+    if (_subagentApis.has(pi) || _hasActiveAgentMarker(ctx)) return;
     // Revoke async authority synchronously, before any teardown await. `_disposed`
     // blocks the outgoing continuation immediately; the root and candidate
     // generations keep queued work stale even if a same-module session_start
@@ -2599,6 +2646,30 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // initialized" in a 5s supervisor crash-loop. The session_start handler now
   // auto-starts for ANY session with auto_start_relay (default true), so new
   // interactive pi sessions are on remote automatically — no /remote-pi needed.
+  return onSessionStart;
+}
+
+const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
+  const applied = _appliedRegistry();
+  if (applied.has(pi)) return;  // this session's pi was already wired
+  applied.add(pi);
+
+  // Once a top-level session owns the relay, later extension instances must
+  // not inherit its module-global state. Defer initialization until
+  // session_start, when Pi exposes whether this is a subagent.
+  if (_rootPi && _rootPi !== pi) {
+    pi.on("session_start", (event, ctx) => {
+      if (_isSubagentSession(event, ctx)) {
+        _subagentApis.add(pi);
+        return;
+      }
+      const onSessionStart = initialize(pi, false);
+      onSessionStart(event, ctx);
+    });
+    return;
+  }
+
+  initialize(pi);
 };
 
 export default extension;
